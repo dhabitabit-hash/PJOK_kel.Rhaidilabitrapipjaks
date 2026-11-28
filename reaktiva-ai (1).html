@@ -1,0 +1,528 @@
+<!doctype html><html lang="en"><head><meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/><meta name="theme-color" content="#050b1a"/>
+<title>REAKTIVA AI – Think Fast. Move Faster.</title>
+<script src="https://cdn.tailwindcss.com/3.4.17"></script>
+<style>html,body{background:#050b1a;color:#e6edf7;font-family:Inter,system-ui,sans-serif;overflow-x:hidden}
+button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid #a3e635;outline-offset:2px}
+.card{background:linear-gradient(160deg,#0c1a36,#08122a);border:1px solid #17305f;border-radius:1.25rem}
+.btn{min-height:48px;padding:0 1.25rem;border-radius:.9rem;font-weight:700;background:#1d6bff;color:#fff}
+.btn:disabled{opacity:.45}.btn.lime{background:#a3e635;color:#050b1a}.btn.ghost{background:#0e2250;border:1px solid #1f3e7a}</style></head><body><div id="root"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.3.1/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prop-types/15.8.1/prop-types.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/react-is@18.3.1/umd/react-is.production.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/recharts@2.12.7/umd/Recharts.js"></script>
+<script>(function(){
+const {useEffect,useRef,useState,lazy,Suspense}=React;
+const {ResponsiveContainer,LineChart,Line,BarChart,Bar,XAxis,YAxis,Tooltip,CartesianGrid}=Recharts;
+const DIRS = ['left', 'right', 'forward', 'backward'];
+const LVL = ['beginner', 'intermediate', 'advanced'];
+const COLORS = { left: '#ef4444', right: '#3b82f6', forward: '#22c55e', backward: '#eab308' };
+const ARROW = { left: '←', right: '→', forward: '↑', backward: '↓' };
+const LV = { beginner: { delay: [2000, 4000], timeout: 5000 }, intermediate: { delay: [1200, 2500], timeout: 4000 }, advanced: { delay: [800, 1800], timeout: 3000 } };
+const pick = (a) => a[Math.floor(Math.random() * a.length)];
+function makeCue(mode) {
+    const d = pick(DIRS);
+    if (mode === 'direction')
+        return { expected: d, label: `Arrow ${d}`, arrow: ARROW[d], color: '#fff' };
+    if (mode === 'color')
+        return { expected: d, label: `Color ${d}`, arrow: '', color: COLORS[d] };
+    // cognitive: white arrow = follow the arrow; coloured arrow = ignore the arrow, follow the COLOUR mapping
+    const c = pick(DIRS), colored = Math.random() < .5;
+    return colored ? { expected: c, label: `Colour rule ${c} (arrow ${d})`, arrow: ARROW[d], color: COLORS[c] } : { expected: d, label: `Arrow rule ${d}`, arrow: ARROW[d], color: '#fff' };
+}
+function metrics(p) {
+    const ids = [11, 12, 23, 24], v = ids.map(i => p[i].visibility ?? 0), vis = v.reduce((a, b) => a + b, 0) / 4;
+    const mx = (i) => 1 - p[i].x; // mirrored (selfie) view: screen-right = "right"
+    return { cx: ids.reduce((a, i) => a + mx(i), 0) / 4, cy: ids.reduce((a, i) => a + p[i].y, 0) / 4, sw: Math.abs(p[11].x - p[12].x), vis, ok: Math.min(...v) > .5 };
+}
+// displacement relative to calibrated baseline, normalised by shoulder width (camera-distance independent)
+function classify(b, c, sens) {
+    const dx = (c.cx - b.cx) / b.sw, ds = c.sw / b.sw - 1, tl = .45 / sens, tz = .2 / sens;
+    const lx = Math.abs(dx) / tl, lz = Math.abs(ds) / tz;
+    if (Math.max(lx, lz) < 1)
+        return null;
+    return lx >= lz ? (dx > 0 ? 'right' : 'left') : (ds > 0 ? 'forward' : 'backward');
+}
+const mean = (a) => a.length ? a.reduce((x, y) => x + y, 0) / a.length : 0;
+const sd = (a) => { const m = mean(a); return Math.sqrt(mean(a.map(x => (x - m) ** 2))); };
+const avgRT = (r) => mean(r.filter(x => x.correct && x.rt != null).map(x => x.rt));
+const acc = (r) => r.length ? r.filter(x => x.correct).length / r.length : 0;
+function adapt(r, l) {
+    const w = r.slice(-5);
+    if (w.length < 5 || r.length % 5)
+        return null;
+    const a = acc(w), miss = w.filter(x => x.rt == null).length, t = w.filter(x => x.rt != null).map(x => x.rt), i = LVL.indexOf(l);
+    if (a >= .8 && miss === 0 && mean(t) < 1500 && sd(t) < 500 && i < 2)
+        return { level: LVL[i + 1], reason: `Raised to ${LVL[i + 1]}: last 5 cues were ${Math.round(a * 100)}% accurate, no misses, avg ${Math.round(mean(t))} ms, consistent timing.` };
+    if ((a <= .4 || miss >= 2) && i > 0)
+        return { level: LVL[i - 1], reason: `Lowered to ${LVL[i - 1]}: last 5 cues had ${Math.round(a * 100)}% accuracy and ${miss} missed cue(s). Build accuracy first.` };
+    return null;
+}
+const K = 'reaktiva.sessions';
+const load = () => { try {
+    return JSON.parse(localStorage.getItem(K) || '[]');
+}
+catch {
+    return [];
+} };
+const save = (s) => { try {
+    localStorage.setItem(K, JSON.stringify([...load(), s]));
+}
+catch { } };
+const clear = () => localStorage.removeItem(K);
+function dirAcc(S) { const all = S.flatMap(s => s.rounds); return DIRS.map(d => { const r = all.filter(x => x.expected === d); return { dir: d, n: r.length, acc: r.length ? Math.round(acc(r) * 100) : null }; }); }
+function coach(S) {
+    if (S.length < 1)
+        return [];
+    const out = [], all = S.flatMap(s => s.rounds), d = dirAcc(S).filter(x => x.n >= 3 && x.acc !== null);
+    if (d.length) {
+        const w = [...d].sort((a, b) => a.acc - b.acc)[0], b = [...d].sort((a, b) => b.acc - a.acc)[0];
+        if (w.acc < 80)
+            out.push(`Weakest direction: ${w.dir} (${w.acc}% over ${w.n} cues). Practise ${w.dir} cues in Beginner before mixing directions.`);
+        if (b.dir !== w.dir)
+            out.push(`Strongest direction: ${b.dir} (${b.acc}%).`);
+    }
+    const a = acc(all);
+    out.push(a < .7 ? `Overall accuracy is ${Math.round(a * 100)}%. Improve accuracy before increasing difficulty.` : `Overall accuracy is ${Math.round(a * 100)}%. Increase challenge gradually once this stays above 80%.`);
+    const miss = all.filter(x => x.rt == null).length;
+    if (miss / all.length > .2)
+        out.push(`${miss} cues were missed. Check lighting and that your full body is in frame, or lower the sensitivity threshold.`);
+    if (S.length >= 4) {
+        const h = Math.floor(S.length / 2), e = avgRT(S.slice(0, h).flatMap(s => s.rounds)), l = avgRT(S.slice(h).flatMap(s => s.rounds));
+        if (e && l)
+            out.push(l < e ? `Reaction time trend: faster by ${Math.round(e - l)} ms (early vs recent sessions).` : `Reaction time trend: ${Math.round(l - e)} ms slower recently. Rest and keep movements comfortable.`);
+    }
+    else
+        out.push('Complete at least 4 sessions to see a reaction-time trend.');
+    out.push('Progress gradually and warm up first. Never move at maximum speed.');
+    return out;
+}
+function csv(S) {
+    const h = 'date,mode,level,rounds,avg_rt_ms,accuracy_pct,duration_s';
+    return [h, ...S.map(s => [s.date, s.mode, s.level, s.rounds.length, Math.round(avgRT(s.rounds)), Math.round(acc(s.rounds) * 100), s.durationSec].join(','))].join('\n');
+}
+
+const WASM = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm';
+const MODEL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
+function Studio() {
+    const vid = useRef(null), cv = useRef(null), lm = useRef(null), du = useRef(null), stream = useRef(null);
+    const [cam, setCam] = useState('off'), [ai, setAi] = useState('idle'), [err, setErr] = useState('');
+    const [front, setFront] = useState(true), [mode, setMode] = useState('direction'), [level, setLevel] = useState('beginner'), [total, setTotal] = useState(10), [sens, setSens] = useState(1);
+    const [phase, setPhase] = useState('idle'), [count, setCount] = useState(3), [cue, setCue] = useState(null), [fb, setFb] = useState(''), [note, setNote] = useState(''), [rounds, setRounds] = useState([]);
+    const [paused, setPaused] = useState(false), [live, setLive] = useState({ vis: 0, ok: false, dir: '–', pose: false });
+    const R = useRef({ phase: 'idle', base: null, cue: null, t0: 0, hist: [], rounds: [], sens: 1, level: 'beginner', mode: 'direction', total: 10, start: 0, timers: [], responded: false, lastUi: 0, cur: null });
+    R.current.sens = sens;
+    R.current.level = level;
+    R.current.mode = mode;
+    R.current.total = total;
+    const ph = (p) => { R.current.phase = p; setPhase(p); };
+    const later = (f, ms) => { R.current.timers.push(setTimeout(f, ms)); };
+    const clearT = () => { R.current.timers.forEach(clearTimeout); R.current.timers = []; };
+    async function startCamera() {
+        setErr('');
+        if (!navigator.mediaDevices?.getUserMedia) {
+            setCam('error');
+            setErr('This browser does not support camera access (needs HTTPS or localhost).');
+            return;
+        }
+        setCam('asking');
+        try {
+            stream.current?.getTracks().forEach(t => t.stop());
+            const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: front ? 'user' : 'environment', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+            stream.current = s;
+            const v = vid.current;
+            v.srcObject = s;
+            v.playsInline = true;
+            v.muted = true;
+            await v.play();
+            setCam('on');
+            if (!lm.current)
+                loadModel();
+        }
+        catch (e) {
+            setCam('error');
+            setErr(e?.name === 'NotAllowedError' ? 'Camera permission was denied. Allow camera access in your browser/site settings and tap Start Camera again. Video is processed on-device only.' : e?.name === 'NotFoundError' ? 'No camera was found on this device.' : 'Camera unavailable: ' + (e?.message || e));
+        }
+    }
+    function stopCamera() { stopRun(); stream.current?.getTracks().forEach(t => t.stop()); stream.current = null; setCam('off'); }
+    async function loadModel() {
+        if (!navigator.onLine) {
+            setAi('error');
+            setErr('You are offline. The pose model must be downloaded once; reconnect and retry.');
+            return;
+        }
+        setAi('loading');
+        try {
+            const m = await import("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs");
+            const f = await m.FilesetResolver.forVisionTasks(WASM);
+            const opts = (d) => ({ baseOptions: { modelAssetPath: MODEL, delegate: d }, runningMode: 'VIDEO', numPoses: 1 });
+            try {
+                lm.current = await m.PoseLandmarker.createFromOptions(f, opts('GPU'));
+            }
+            catch {
+                lm.current = await m.PoseLandmarker.createFromOptions(f, opts('CPU'));
+            }
+            du.current = { m };
+            setAi('ready');
+        }
+        catch (e) {
+            setAi('error');
+            setErr('Pose model failed to load: ' + (e?.message || e));
+        }
+    }
+    // detection loop
+    useEffect(() => {
+        if (cam !== 'on' || ai !== 'ready')
+            return;
+        let raf = 0, last = 0;
+        const fps = (navigator.hardwareConcurrency || 4) <= 4 ? 15 : 30;
+        const loop = (now) => {
+            raf = requestAnimationFrame(loop);
+            const v = vid.current, c = cv.current;
+            if (!v || !c || v.readyState < 2 || now - last < 1000 / fps)
+                return;
+            last = now;
+            const res = lm.current.detectForVideo(v, now);
+            c.width = v.videoWidth;
+            c.height = v.videoHeight;
+            const x = c.getContext('2d');
+            x.clearRect(0, 0, c.width, c.height);
+            const p = res.landmarks?.[0];
+            const r = R.current;
+            if (!p) {
+                r.cur = null;
+                if (now - r.lastUi > 300) {
+                    r.lastUi = now;
+                    setLive({ vis: 0, ok: false, dir: '–', pose: false });
+                }
+                return;
+            }
+            const { DrawingUtils, PoseLandmarker } = du.current.m;
+            const d = new DrawingUtils(x);
+            d.drawConnectors(p, PoseLandmarker.POSE_CONNECTIONS, { color: '#1d6bff', lineWidth: 3 });
+            d.drawLandmarks(p, { color: '#a3e635', radius: 3 });
+            const m = metrics(p);
+            r.cur = m;
+            r.hist = [...r.hist.slice(-5), m];
+            let dir = null;
+            if (r.phase === 'cue' && !r.responded && m.ok && r.base) {
+                dir = classify(r.base, m, r.sens);
+                if (dir)
+                    respond(dir, performance.now(), m.vis);
+            }
+            if (now - r.lastUi > 300) {
+                r.lastUi = now;
+                setLive({ vis: m.vis, ok: m.ok, dir: dir ?? '–', pose: true });
+            }
+        };
+        raf = requestAnimationFrame(loop);
+        return () => cancelAnimationFrame(raf);
+    }, [cam, ai]);
+    useEffect(() => () => { stream.current?.getTracks().forEach(t => t.stop()); clearT(); }, []);
+    function record(detected, rt, conf) {
+        const r = R.current;
+        if (r.responded)
+            return;
+        r.responded = true;
+        clearT();
+        const row = { n: r.rounds.length + 1, cue: r.cue.label, expected: r.cue.expected, detected, rt, correct: detected === r.cue.expected, conf: +conf.toFixed(2) };
+        r.rounds = [...r.rounds, row];
+        setRounds(r.rounds);
+        setFb(rt == null ? 'Missed – no movement detected' : row.correct ? `Correct · ${Math.round(rt)} ms` : `Wrong direction (${detected}) · expected ${row.expected}`);
+        ph('fb');
+        const a = adapt(r.rounds, r.level);
+        if (a) {
+            setLevel(a.level);
+            setNote(a.reason);
+        }
+        later(nextRound, 1400);
+    }
+    const respond = (d, t, conf) => record(d, t - R.current.t0, conf);
+    function nextRound() {
+        const r = R.current;
+        if (r.rounds.length >= r.total) {
+            finish();
+            return;
+        }
+        ph('wait');
+        setCue(null);
+        setFb('');
+        const [a, b] = LV[r.level].delay;
+        later(showCue, a + Math.random() * (b - a));
+    }
+    function showCue() {
+        const r = R.current, h = r.hist;
+        if (!r.cur || !r.cur.ok || h.length < 3) {
+            setFb('Step into frame – full upper body must be visible');
+            later(showCue, 600);
+            return;
+        }
+        const n = h.length;
+        r.base = { cx: h.reduce((s, m) => s + m.cx, 0) / n, cy: h.reduce((s, m) => s + m.cy, 0) / n, sw: h.reduce((s, m) => s + m.sw, 0) / n, vis: r.cur.vis, ok: true }; // calibration = avg of last frames before cue
+        const c = makeCue(r.mode);
+        r.cue = c;
+        setCue(c);
+        setFb('');
+        r.responded = false;
+        r.t0 = performance.now();
+        ph('cue');
+        later(() => record('none', null, r.cur?.vis ?? 0), LV[r.level].timeout);
+    }
+    function start() {
+        if (cam !== 'on' || ai !== 'ready')
+            return;
+        const r = R.current;
+        clearT();
+        r.rounds = [];
+        setRounds([]);
+        setNote('');
+        setPaused(false);
+        r.start = Date.now();
+        ph('count');
+        setCount(3);
+        [1, 2].forEach(i => later(() => setCount(3 - i), i * 1000));
+        later(nextRound, 3000);
+    }
+    function stopRun() { clearT(); ph('idle'); setCue(null); setPaused(false); }
+    function finish() {
+        const r = R.current;
+        clearT();
+        if (r.rounds.length)
+            save({ id: crypto.randomUUID?.() ?? String(Date.now()), date: new Date().toISOString(), mode: r.mode, level: r.level, durationSec: Math.round((Date.now() - r.start) / 1000), rounds: r.rounds });
+        ph('done');
+        setCue(null);
+    }
+    function pause() { clearT(); setPaused(true); setFb('Paused'); }
+    function resume() { setPaused(false); setFb(''); nextRound(); }
+    function skip() { clearT(); R.current.responded = true; nextRound(); }
+    const Seg = ({ v, set, o }) => React.createElement("div", { className: "grid grid-flow-col gap-1 p-1 rounded-xl bg-[#08122a]", role: "group" }, o.map(x => React.createElement("button", { key: x, onClick: () => set(isNaN(+x) ? x : +x), disabled: phase !== 'idle' && phase !== 'done', "aria-pressed": String(v) === x, className: `min-h-11 rounded-lg text-sm font-semibold capitalize ${String(v) === x ? 'bg-[#1d6bff] text-white' : 'text-slate-300'}` }, x)));
+    const running = phase !== 'idle' && phase !== 'done';
+    return React.createElement("div", { className: "grid gap-4 lg:grid-cols-2" },
+        React.createElement("section", { className: "card p-3 grid gap-3", "aria-label": "Camera" },
+            React.createElement("div", { className: "relative rounded-xl overflow-hidden bg-black aspect-[4/3] max-h-[55vh] w-full" },
+                React.createElement("video", { ref: vid, className: "w-full h-full object-cover", style: { transform: front ? 'scaleX(-1)' : 'none' }, playsInline: true, muted: true, "aria-label": "Live camera preview" }),
+                React.createElement("canvas", { ref: cv, className: "absolute inset-0 w-full h-full object-cover pointer-events-none", style: { transform: front ? 'scaleX(-1)' : 'none' } }),
+                cam !== 'on' && React.createElement("div", { className: "absolute inset-0 grid place-items-center p-4 text-center text-sm text-slate-300" }, "Camera is off. Frames are processed locally; no video is uploaded or stored.")),
+            React.createElement("div", { className: "grid grid-cols-2 gap-2" }, cam !== 'on' ? React.createElement("button", { className: "btn lime col-span-2", onClick: startCamera, disabled: cam === 'asking' }, cam === 'asking' ? 'Waiting for permission…' : 'Start Camera') : React.createElement(React.Fragment, null,
+                React.createElement("button", { className: "btn ghost", onClick: () => { setFront(!front); setTimeout(startCamera, 0); }, disabled: running }, "Flip camera"),
+                React.createElement("button", { className: "btn ghost", onClick: stopCamera }, "Stop Camera"))),
+            err && React.createElement("p", { role: "alert", className: "text-sm text-amber-300" },
+                err,
+                ai === 'error' && React.createElement("button", { className: "underline ml-2", onClick: loadModel }, "Retry")),
+            React.createElement("dl", { className: "grid grid-cols-2 gap-2 text-xs", "aria-label": "Analysis status" }, [['Camera', cam], ['Pose model', ai], ['Pose detected', live.pose ? 'yes' : 'no'], ['Landmark visibility', Math.round(live.vis * 100) + '%'], ['Body in frame', live.ok ? 'yes' : 'no'], ['Last detected move', live.dir]].map(([k, v]) => React.createElement("div", { key: k, className: "rounded-lg bg-[#08122a] p-2" },
+                React.createElement("dt", { className: "text-slate-400" }, k),
+                React.createElement("dd", { className: "font-bold capitalize" }, v))))),
+        React.createElement("section", { className: "grid gap-3 content-start" },
+            React.createElement("div", { className: "card p-4 grid place-items-center min-h-[200px] text-center", "aria-live": "assertive" },
+                phase === 'idle' && React.createElement("p", { className: "text-slate-300" }, "Start the camera, wait for \u201CPose model: ready\u201D, stand with your upper body in frame, then press Start."),
+                phase === 'count' && React.createElement("p", { className: "text-7xl font-black text-[#a3e635]" }, count),
+                phase === 'wait' && React.createElement("p", { className: "text-xl text-slate-300" },
+                    "Get ready\u2026",
+                    React.createElement("span", { className: "block text-sm text-amber-300" }, fb)),
+                phase === 'cue' && cue && React.createElement("div", null,
+                    React.createElement("div", { className: "text-[7rem] leading-none font-black", style: { color: cue.color } }, cue.arrow || '●'),
+                    mode === 'color' && React.createElement("p", { className: "text-sm text-slate-300 mt-2" }, "Colour \u2192 direction: red left \u00B7 blue right \u00B7 green forward \u00B7 yellow backward"),
+                    mode === 'cognitive' && React.createElement("p", { className: "text-sm text-slate-300 mt-2" }, "White arrow: follow the arrow. Coloured arrow: ignore the arrow, follow the colour.")),
+                phase === 'fb' && React.createElement("p", { className: "text-2xl font-bold" }, fb),
+                phase === 'done' && React.createElement("div", null,
+                    React.createElement("p", { className: "text-2xl font-bold" }, "Session saved"),
+                    React.createElement("p", { className: "text-slate-300" },
+                        Math.round(acc(rounds) * 100),
+                        "% accurate \u00B7 avg ",
+                        Math.round(avgRT(rounds)) || '–',
+                        " ms"))),
+            note && React.createElement("p", { className: "card p-3 text-sm", role: "status" },
+                "\u2699 ",
+                note),
+            React.createElement("p", { className: "text-sm text-slate-300" },
+                "Round ",
+                Math.min(rounds.length + (running ? 1 : 0), total),
+                " / ",
+                total),
+            React.createElement("div", { className: "grid grid-cols-2 gap-2" }, !running ? React.createElement("button", { className: "btn lime col-span-2", onClick: start, disabled: cam !== 'on' || ai !== 'ready' }, phase === 'done' ? 'Restart' : 'Start') : React.createElement(React.Fragment, null,
+                paused ? React.createElement("button", { className: "btn lime", onClick: resume }, "Resume") : React.createElement("button", { className: "btn ghost", onClick: pause }, "Pause"),
+                React.createElement("button", { className: "btn ghost", onClick: skip, disabled: paused || phase !== 'cue' }, "Next cue"),
+                React.createElement("button", { className: "btn col-span-2", onClick: finish }, "Finish"))),
+            React.createElement("div", { className: "card p-3 grid gap-3 text-sm" },
+                React.createElement("div", null,
+                    React.createElement("b", null, "Mode"),
+                    React.createElement(Seg, { v: mode, set: setMode, o: ['direction', 'color', 'cognitive'] })),
+                React.createElement("div", null,
+                    React.createElement("b", null, "Difficulty"),
+                    " ",
+                    React.createElement("span", { className: "text-slate-400" }, "(manual; may adapt, with explanation)"),
+                    React.createElement(Seg, { v: level, set: setLevel, o: [...LVL] })),
+                React.createElement("div", null,
+                    React.createElement("b", null, "Rounds"),
+                    React.createElement(Seg, { v: total, set: setTotal, o: ['5', '10', '20'] })),
+                React.createElement("label", null,
+                    React.createElement("b", null, "Movement sensitivity"),
+                    " (",
+                    sens.toFixed(1),
+                    "\u00D7)",
+                    React.createElement("input", { type: "range", min: ".5", max: "2", step: ".1", value: sens, onChange: e => setSens(+e.target.value), className: "w-full accent-[#a3e635]" }))),
+            React.createElement("p", { className: "text-xs text-slate-400" }, "Safety: warm up first, use a clear non-slippery area, keep obstacles away, and move at a comfortable range, never at maximum speed. Educational estimate of cue-to-detected-movement time, not a medical measurement.")));
+}
+
+const TOP = [['home', 'Overview'], ['training', 'Training'], ['analysis', 'AI Analysis'], ['performance', 'Performance'], ['how', 'How It Works'], ['about', 'About']];
+const BOT = [['home', 'Home', '⌂'], ['training', 'Training', '◉'], ['analysis', 'Analysis', '✦'], ['performance', 'Profile', '☺']];
+const Skeleton = () => React.createElement("svg", { viewBox: "0 0 200 240", className: "w-full max-w-xs mx-auto", role: "img", "aria-label": "Pose skeleton illustration with direction arrows" },
+    React.createElement("g", { stroke: "#1d6bff", strokeWidth: "3", strokeLinecap: "round" },
+        React.createElement("path", { d: "M100 50V120M100 65L65 95L55 130M100 65L135 90L150 60M100 120L80 170L70 220M100 120L125 165L150 200" })),
+    React.createElement("g", { fill: "#a3e635" },
+        React.createElement("circle", { cx: "100", cy: "35", r: "14" }),
+        [[100, 65], [65, 95], [135, 90], [100, 120], [80, 170], [125, 165], [70, 220], [150, 200]].map(([x, y], i) => React.createElement("circle", { key: i, cx: x, cy: y, r: "5" }))),
+    React.createElement("g", { stroke: "#a3e635", strokeWidth: "3", fill: "none" },
+        React.createElement("path", { d: "M165 120h25m-7-7l7 7-7 7M35 120H10m7-7l-7 7 7 7" })));
+const Card = ({ t, d }) => React.createElement("div", { className: "card p-4" },
+    React.createElement("h3", { className: "font-bold text-[#a3e635]" }, t),
+    React.createElement("p", { className: "text-sm text-slate-300 mt-1" }, d));
+const H = ({ c }) => React.createElement("h2", { className: "text-2xl font-black mb-3" }, c);
+function Home({ go }) {
+    return React.createElement("div", { className: "grid gap-8" },
+        React.createElement("section", { className: "grid md:grid-cols-2 gap-6 items-center" },
+            React.createElement("div", null,
+                React.createElement("p", { className: "text-[#a3e635] font-bold text-sm tracking-widest" }, "AI SPORTS SCIENCE"),
+                React.createElement("h1", { className: "text-4xl sm:text-5xl font-black leading-tight" },
+                    "Think Fast.",
+                    React.createElement("br", null),
+                    "Move Faster."),
+                React.createElement("p", { className: "mt-3 text-slate-300" }, "Train your reaction speed, coordination, and agility with AI-powered movement analysis."),
+                React.createElement("div", { className: "mt-5 grid sm:flex gap-3" },
+                    React.createElement("button", { className: "btn lime", onClick: () => go('training') }, "Start Training"),
+                    React.createElement("button", { className: "btn ghost", onClick: () => go('how') }, "Explore Technology"))),
+            React.createElement("div", { className: "card p-4" },
+                React.createElement(Skeleton, null))),
+        React.createElement("section", null,
+            React.createElement(H, { c: "Features" }),
+            React.createElement("div", { className: "grid sm:grid-cols-2 lg:grid-cols-3 gap-3" }, [['Real-Time Pose Tracking', 'MediaPipe Pose Landmarker runs in your browser.'], ['Reaction Time Analysis', 'Cue timestamp to detected movement, via performance.now().'], ['Movement Accuracy', 'Direction from shoulder/hip centre displacement.'], ['Adaptive Training', 'Difficulty changes with accuracy, speed, consistency and misses, always explained.'], ['Performance Analytics', 'Charts, history and CSV export from your real sessions.']].map(([t, d]) => React.createElement(Card, { key: t, t: t, d: d })))),
+        React.createElement("section", null,
+            React.createElement(H, { c: "How it works" }),
+            React.createElement("ol", { className: "grid sm:grid-cols-4 gap-3" }, ['See the visual cue', 'React and move', 'AI analyzes your movement', 'Review your performance'].map((s, i) => React.createElement("li", { key: s, className: "card p-4" },
+                React.createElement("span", { className: "text-[#a3e635] font-black" },
+                    "0",
+                    i + 1),
+                React.createElement("p", { className: "font-semibold" }, s))))),
+        React.createElement("section", { className: "card p-5" },
+            React.createElement(H, { c: "Why reaction and coordination matter" }),
+            React.createElement("p", { className: "text-slate-300 text-sm" }, "In sport, the athlete who reads a cue and moves correctly first often wins the contest. Reaction speed, coordination and decision-making are trainable skills that support agility, safer movement and better game play.")));
+}
+function Perf() {
+    const [S, setS] = useState(load());
+    if (!S.length)
+        return React.createElement("div", { className: "card p-6 text-center" },
+            React.createElement(H, { c: "Performance" }),
+            React.createElement("p", { className: "text-slate-300" }, "No sessions yet. Complete a training session to see metrics. Demo data is never shown."));
+    const all = S.flatMap(s => s.rounds), last = S[S.length - 1];
+    const K = [['Avg reaction', Math.round(avgRT(all)) + ' ms'], ['Accuracy', Math.round(acc(all) * 100) + '%'], ['Correct', all.filter(r => r.correct).length], ['Incorrect', all.filter(r => !r.correct).length], ['Rounds', all.length], ['Time', Math.round(S.reduce((a, s) => a + s.durationSec, 0) / 60 * 10) / 10 + ' min'], ['Level', last.level]];
+    const ch = (t, child) => React.createElement("div", { className: "card p-3" },
+        React.createElement("h3", { className: "font-bold text-sm mb-2" }, t),
+        React.createElement("div", { className: "h-48" },
+            React.createElement(ResponsiveContainer, null, child)));
+    const ax = { stroke: '#64748b', fontSize: 11 }, tt = { contentStyle: { background: '#0c1a36', border: '1px solid #17305f' } };
+    return React.createElement("div", { className: "grid gap-4" },
+        React.createElement(H, { c: "Performance" }),
+        React.createElement("div", { className: "grid grid-cols-2 sm:grid-cols-4 gap-2" }, K.map(([k, v]) => React.createElement("div", { key: k, className: "card p-3" },
+            React.createElement("p", { className: "text-xs text-slate-400" }, k),
+            React.createElement("p", { className: "text-xl font-black capitalize" }, v)))),
+        React.createElement("div", { className: "grid md:grid-cols-2 gap-3" },
+            ch('Reaction time per round (latest session, ms)', React.createElement(LineChart, { data: last.rounds.map(r => ({ n: r.n, ms: r.rt ? Math.round(r.rt) : null })) },
+                React.createElement(CartesianGrid, { stroke: "#17305f" }),
+                React.createElement(XAxis, { dataKey: "n", ...ax }),
+                React.createElement(YAxis, { ...ax, width: 36 }),
+                React.createElement(Tooltip, { ...tt }),
+                React.createElement(Line, { dataKey: "ms", stroke: "#a3e635", connectNulls: true }))),
+            ch('Accuracy by direction (%)', React.createElement(BarChart, { data: dirAcc(S).map(d => ({ ...d, acc: d.acc ?? 0 })) },
+                React.createElement(CartesianGrid, { stroke: "#17305f" }),
+                React.createElement(XAxis, { dataKey: "dir", ...ax }),
+                React.createElement(YAxis, { domain: [0, 100], ...ax, width: 30 }),
+                React.createElement(Tooltip, { ...tt }),
+                React.createElement(Bar, { dataKey: "acc", fill: "#1d6bff" }))),
+            ch('Accuracy across sessions (%)', React.createElement(LineChart, { data: S.map((s, i) => ({ n: i + 1, acc: Math.round(acc(s.rounds) * 100) })) },
+                React.createElement(CartesianGrid, { stroke: "#17305f" }),
+                React.createElement(XAxis, { dataKey: "n", ...ax }),
+                React.createElement(YAxis, { domain: [0, 100], ...ax, width: 30 }),
+                React.createElement(Tooltip, { ...tt }),
+                React.createElement(Line, { dataKey: "acc", stroke: "#1d6bff" }))),
+            ch('Consistency (reaction-time SD per session, ms; lower is steadier)', React.createElement(BarChart, { data: S.map((s, i) => ({ n: i + 1, sd: Math.round(sd(s.rounds.filter(r => r.rt != null).map(r => r.rt))) })) },
+                React.createElement(CartesianGrid, { stroke: "#17305f" }),
+                React.createElement(XAxis, { dataKey: "n", ...ax }),
+                React.createElement(YAxis, { ...ax, width: 36 }),
+                React.createElement(Tooltip, { ...tt }),
+                React.createElement(Bar, { dataKey: "sd", fill: "#a3e635" })))),
+        React.createElement("div", { className: "card p-3 overflow-x-auto" },
+            React.createElement("h3", { className: "font-bold text-sm mb-2" }, "Session history"),
+            React.createElement("table", { className: "w-full text-sm min-w-[420px]" },
+                React.createElement("thead", { className: "text-left text-slate-400" },
+                    React.createElement("tr", null,
+                        React.createElement("th", null, "Date"),
+                        React.createElement("th", null, "Rounds"),
+                        React.createElement("th", null, "Avg RT"),
+                        React.createElement("th", null, "Acc"),
+                        React.createElement("th", null, "Level"))),
+                React.createElement("tbody", null, [...S].reverse().map(s => React.createElement("tr", { key: s.id, className: "border-t border-[#17305f]" },
+                    React.createElement("td", null, new Date(s.date).toLocaleString()),
+                    React.createElement("td", null, s.rounds.length),
+                    React.createElement("td", null,
+                        Math.round(avgRT(s.rounds)) || '–',
+                        " ms"),
+                    React.createElement("td", null,
+                        Math.round(acc(s.rounds) * 100),
+                        "%"),
+                    React.createElement("td", { className: "capitalize" }, s.level)))))),
+        React.createElement("div", { className: "grid grid-cols-2 gap-2" },
+            React.createElement("button", { className: "btn lime", onClick: () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv(S)], { type: 'text/csv' })); a.download = 'reaktiva-sessions.csv'; a.click(); } }, "Export CSV"),
+            React.createElement("button", { className: "btn ghost", onClick: () => { if (confirm('Delete all local session history?')) {
+                    clear();
+                    setS([]);
+                } } }, "Clear data")));
+}
+function Analysis() {
+    const S = load(), c = coach(S);
+    return React.createElement("div", { className: "grid gap-4 max-w-2xl" },
+        React.createElement(H, { c: "AI Coach" }),
+        React.createElement("p", { className: "text-xs text-slate-400" }, "Rule-based coach (no external AI API). Every tip is computed from your recorded sessions."),
+        !S.length ? React.createElement("div", { className: "card p-5 text-slate-300" }, "More sessions are needed. Complete a training session and the coach will explain your results here.") : React.createElement("ul", { className: "grid gap-2" }, c.map((t, i) => React.createElement("li", { key: i, className: "card p-4 text-sm" }, t))));
+}
+const How = () => React.createElement("div", { className: "grid gap-4" },
+    React.createElement(H, { c: "How it works" }),
+    React.createElement("div", { className: "grid md:grid-cols-3 gap-3" }, [['Input', 'Randomized visual cues · camera frames (local only) · student movement'], ['Process', 'Pose estimation → landmark tracking → movement classification (shoulder/hip centre displacement ÷ shoulder width vs. calibrated baseline) → response time → accuracy'], ['Output', 'Reaction time · movement accuracy · performance report · rule-based recommendations']].map(([t, d], i) => React.createElement("div", { key: t, className: "card p-4 relative" },
+        React.createElement("h3", { className: "font-black text-[#a3e635]" }, t),
+        React.createElement("p", { className: "text-sm text-slate-300 mt-2" }, d),
+        i < 2 && React.createElement("span", { className: "hidden md:block absolute -right-3 top-1/2 text-[#1d6bff] text-2xl" }, "\u2192")))),
+    React.createElement("p", { className: "text-sm text-slate-300" }, "Response Time = Movement Timestamp \u2212 Cue Timestamp. Movement timestamp is the frame where displacement crosses the sensitivity threshold, so it includes camera and model latency."));
+const About = () => React.createElement("div", { className: "grid gap-4 max-w-2xl" },
+    React.createElement(H, { c: "About" }),
+    React.createElement("p", { className: "text-lg" }, "Making sports training more measurable, engaging, and accessible through artificial intelligence."),
+    React.createElement("p", { className: "text-sm text-slate-300" }, "Built on sport science, biomechanics, reaction time, motor coordination, agility, cognitive decision-making and movement analysis."),
+    React.createElement("p", { className: "card p-4 text-sm" }, "REAKTIVA AI is an educational sports-science prototype, not a medical or neurological diagnostic system. Camera frames are processed in your browser; raw video is never uploaded or saved. Only session summaries are stored locally."));
+function App() {
+    const [p, setP] = useState('home'), [m, setM] = useState(false);
+    const go = (x) => { setP(x); setM(false); scrollTo(0, 0); };
+    return React.createElement("div", { className: "min-h-screen pb-24 md:pb-0", style: { paddingTop: 'env(safe-area-inset-top)' } },
+        React.createElement("header", { className: "sticky top-0 z-20 bg-[#050b1a]/95 border-b border-[#17305f]" },
+            React.createElement("div", { className: "max-w-6xl mx-auto px-4 h-14 flex items-center justify-between gap-2" },
+                React.createElement("button", { onClick: () => go('home'), className: "font-black tracking-wide" },
+                    "REAKTIVA ",
+                    React.createElement("span", { className: "text-[#a3e635]" }, "AI")),
+                React.createElement("nav", { className: "hidden md:flex gap-1", "aria-label": "Main" }, TOP.map(([k, l]) => React.createElement("button", { key: k, onClick: () => go(k), "aria-current": p === k ? 'page' : undefined, className: `px-3 min-h-11 rounded-lg text-sm ${p === k ? 'text-[#a3e635] font-bold' : 'text-slate-300'}` }, l))),
+                React.createElement("button", { className: "btn lime hidden md:block", onClick: () => go('training') }, "Start Training"),
+                React.createElement("button", { className: "md:hidden btn ghost", "aria-expanded": m, "aria-label": "More pages", onClick: () => setM(!m) }, "\u2630")),
+            m && React.createElement("div", { className: "md:hidden px-4 pb-3 grid gap-2" }, [['how', 'How It Works'], ['about', 'About']].map(([k, l]) => React.createElement("button", { key: k, className: "btn ghost", onClick: () => go(k) }, l)))),
+        React.createElement("main", { className: "max-w-6xl mx-auto px-4 py-5" },
+            p === 'home' && React.createElement(Home, { go: go }),
+            p === 'training' && React.createElement(Suspense, { fallback: React.createElement("p", null, "Loading studio\u2026") },
+                React.createElement(Studio, null)),
+            p === 'analysis' && React.createElement(Analysis, null),
+            p === 'performance' && React.createElement(Perf, null),
+            p === 'how' && React.createElement(How, null),
+            p === 'about' && React.createElement(About, null)),
+        React.createElement("footer", { className: "hidden md:block text-center text-xs text-slate-500 py-6" }, "REAKTIVA AI \u00B7 Think Fast. Move Faster. \u00B7 Educational prototype"),
+        React.createElement("nav", { className: "md:hidden fixed bottom-0 inset-x-0 z-20 bg-[#08122a] border-t border-[#17305f] grid grid-cols-4", style: { paddingBottom: 'env(safe-area-inset-bottom)' }, "aria-label": "Primary" }, BOT.map(([k, l, i]) => React.createElement("button", { key: k, onClick: () => go(k), "aria-current": p === k ? 'page' : undefined, className: `min-h-14 grid place-items-center text-xs ${p === k ? 'text-[#a3e635] font-bold' : 'text-slate-300'}` },
+            React.createElement("span", { className: "text-lg leading-none" }, i),
+            l))));
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+})();</script></body></html>
